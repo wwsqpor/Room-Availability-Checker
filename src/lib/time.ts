@@ -38,6 +38,10 @@ export const formatTime = (totalMinutes: number): string => {
 const formatBoundary = (minutes: number): string =>
   minutes === MINUTES_PER_DAY ? '24:00' : formatTime(minutes);
 
+// Latest end time that keeps a booking within the maximum duration, capped at the end of the day.
+const latestAllowedEnd = (start: number): number =>
+  Math.min(start + MAX_DURATION_MINUTES, MINUTES_PER_DAY);
+
 export const formatDuration = (minutes: number): string => {
   const h = Math.floor(minutes / 60);
   const m = minutes % 60;
@@ -103,7 +107,8 @@ export const validateRequest = (
   if (duration > MAX_DURATION_MINUTES)
     return invalid(
       'DURATION_OUT_OF_RANGE',
-      `Duration must not exceed ${MAX_DURATION_MINUTES} minutes (requested ${duration} min).`,
+      `Duration must not exceed ${MAX_DURATION_MINUTES} minutes (requested ${duration} min). ` +
+        `Shorten the booking or end by ${formatBoundary(latestAllowedEnd(start))}.`,
     );
 
   const openFrom = hours.openFrom ?? 0;
