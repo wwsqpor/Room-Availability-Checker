@@ -1,13 +1,42 @@
+// Room availability rule engine.
+// Pure functions only: no clock access, no mutation of the inputs. Times are whole minutes since 00:00.
+
+export const MINUTES_PER_DAY = 1440;
+export const MAX_DURATION_MINUTES = 120;
+
+export type Booking = { id: string; start: number; end: number; student: string };
+
+export type ReasonCode =
+  | 'OK'
+  | 'START_INVALID'
+  | 'DURATION_INVALID'
+  | 'START_NOT_FUTURE'
+  | 'DURATION_OUT_OF_RANGE'
+  | 'OUTSIDE_HOURS'
+  | 'ROOM_BLOCKED'
+  | 'OVERLAP';
+
+export type InvalidCode = Exclude<ReasonCode, 'OK' | 'ROOM_BLOCKED' | 'OVERLAP'>;
+
 export type ValidationResult =
   | { ok: true }
-  | { ok: false; reason: string };
+  | { ok: false; code: InvalidCode; reason: string };
+
+export type OpeningHours = { openFrom?: number; openTo?: number };
+
+// ---------- formatting ----------
 
 export const formatTime = (totalMinutes: number): string => {
-  const clamped = ((totalMinutes % 1440) + 1440) % 1440;
+  if (!Number.isFinite(totalMinutes)) return '--:--';
+  const clamped = ((totalMinutes % MINUTES_PER_DAY) + MINUTES_PER_DAY) % MINUTES_PER_DAY;
   const h = Math.floor(clamped / 60);
   const m = clamped % 60;
   return `${h.toString().padStart(2, '0')}:${m.toString().padStart(2, '0')}`;
 };
+
+// Like formatTime, but shows the end of the day as 24:00 instead of 00:00.
+const formatBoundary = (minutes: number): string =>
+  minutes === MINUTES_PER_DAY ? '24:00' : formatTime(minutes);
 
 export const formatDuration = (minutes: number): string => {
   const h = Math.floor(minutes / 60);
@@ -17,63 +46,128 @@ export const formatDuration = (minutes: number): string => {
   return `${h}h ${m} min`;
 };
 
+// ---------- overlap ----------
+
+// Half-open intervals [start, end): back-to-back bookings do not overlap.
 export const overlaps = (aStart: number, aEnd: number, bStart: number, bEnd: number): boolean =>
   aStart < bEnd && bStart < aEnd;
 
-export const collidesWithAny = (start: number, end: number, bookings: { start: number; end: number }[]): boolean =>
-  bookings.some((b) => overlaps(start, end, b.start, b.end));
+export const findConflicts = (
+  start: number,
+  end: number,
+  bookings: readonly Booking[],
+): Booking[] =>
+  bookings
+    .filter((b) => overlaps(start, end, b.start, b.end))
+    .map((b) => ({ ...b })) // copies, so callers can never change the stored bookings
+    .sort((a, b) => a.start - b.start || a.end - b.end);
+
+export const collidesWithAny = (
+  start: number,
+  end: number,
+  bookings: readonly { start: number; end: number }[],
+): boolean => bookings.some((b) => overlaps(start, end, b.start, b.end));
+
+// ---------- input validation ----------
+
+const invalid = (code: InvalidCode, reason: string): ValidationResult => ({ ok: false, code, reason });
+
+// `now` comes from the program, not from the user. A bad value is a bug, so it throws
+// instead of silently passing the "start is in the future" check (start <= NaN is always false).
+const assertValidNow = (now: number): void => {
+  if (!Number.isFinite(now)) throw new TypeError('now must be a finite number of minutes since 00:00');
+};
+
+// Order of checks (the first failure wins):
+// START_INVALID, DURATION_INVALID, START_NOT_FUTURE, DURATION_OUT_OF_RANGE, OUTSIDE_HOURS.
+export const validateRequest = (
+  start: number,
+  end: number,
+  now: number,
+  hours: OpeningHours = {},
+): ValidationResult => {
+  assertValidNow(now);
+
+  // Number.isInteger is false for NaN, Infinity, decimals and non-numbers.
+  if (!Number.isInteger(start) || start < 0 || start >= MINUTES_PER_DAY)
+    return invalid('START_INVALID', 'Enter a valid start time between 00:00 and 23:59, in whole minutes.');
+  if (!Number.isInteger(end))
+    return invalid('DURATION_INVALID', 'Enter a valid end time, in whole minutes.');
+
+  if (start <= now)
+    return invalid('START_NOT_FUTURE', `Start time must be after the current time (${formatTime(now)}). Choose a later time.`);
+
+  const duration = end - start;
+  if (duration <= 0)
+    return invalid('DURATION_OUT_OF_RANGE', 'End time must be after the start time.');
+  if (duration > MAX_DURATION_MINUTES)
+    return invalid(
+      'DURATION_OUT_OF_RANGE',
+      `Duration must not exceed ${MAX_DURATION_MINUTES} minutes (requested ${duration} min).`,
+    );
+
+  const openFrom = hours.openFrom ?? 0;
+  const openTo = hours.openTo ?? MINUTES_PER_DAY;
+  if (start < openFrom || end > openTo)
+    return invalid(
+      'OUTSIDE_HOURS',
+      `This room can only be booked between ${formatBoundary(openFrom)} and ${formatBoundary(openTo)}.`,
+    );
+
+  return { ok: true };
+};
+
+// ---------- availability ----------
 
 export type AvailabilityResult =
-  | { status: 'available' }
-  | { status: 'invalid'; reason: string }
-  | { status: 'blocked'; reason?: string }
-  | { status: 'conflict'; conflicts: { id: string; start: number; end: number; student: string }[] };
+  | { status: 'available'; available: true; code: 'OK'; message: string }
+  | { status: 'invalid'; available: false; code: InvalidCode; message: string; reason: string }
+  | { status: 'blocked'; available: false; code: 'ROOM_BLOCKED'; message: string; reason?: string }
+  | { status: 'conflict'; available: false; code: 'OVERLAP'; message: string; conflicts: Booking[] };
 
+const MESSAGES = {
+  OK: 'Available. This room is free for the requested time. You can book it.',
+  ROOM_BLOCKED: 'Unavailable. This room is blocked and cannot be booked. Try another room.',
+  OVERLAP: 'Unavailable. The room is already booked during part of this time. Try a different time or room.',
+} as const;
+
+// Order of checks: invalid input, then blocked room, then overlapping bookings.
+// The function never changes `room` or its bookings.
 export const checkAvailability = (
-  room: { blocked: boolean; blockReason?: string; bookings: { id: string; start: number; end: number; student: string }[] },
+  room: OpeningHours & {
+    blocked: boolean;
+    blockReason?: string;
+    bookings: readonly Booking[];
+  },
   start: number,
   end: number,
   now: number,
 ): AvailabilityResult => {
-  if (room.blocked) {
-    return { status: 'blocked', reason: room.blockReason };
-  }
-
-  const validation = validateRequest(start, end, now);
+  const validation = validateRequest(start, end, now, room);
   if (!validation.ok) {
-    return { status: 'invalid', reason: validation.reason };
+    return {
+      status: 'invalid',
+      available: false,
+      code: validation.code,
+      message: validation.reason,
+      reason: validation.reason,
+    };
   }
 
-  const conflicts = room.bookings.filter((b) => overlaps(start, end, b.start, b.end));
+  if (room.blocked) {
+    return {
+      status: 'blocked',
+      available: false,
+      code: 'ROOM_BLOCKED',
+      message: MESSAGES.ROOM_BLOCKED,
+      reason: room.blockReason,
+    };
+  }
+
+  const conflicts = findConflicts(start, end, room.bookings);
   if (conflicts.length > 0) {
-    return { status: 'conflict', conflicts };
+    return { status: 'conflict', available: false, code: 'OVERLAP', message: MESSAGES.OVERLAP, conflicts };
   }
 
-  return { status: 'available' };
-};
-
-export const validateRequest = (startRaw: number, endRaw: number, now: number): ValidationResult => {
-  const start = Math.round(startRaw);
-  const end = Math.round(endRaw);
-
-  if (!Number.isFinite(start)) return { ok: false, reason: 'Start time is not a valid number.' };
-  if (!Number.isFinite(end)) return { ok: false, reason: 'End time is not a valid number.' };
-
-  if (!Number.isInteger(startRaw) || startRaw !== start)
-    return { ok: false, reason: 'Start time must be a whole number (in minutes).' };
-  if (!Number.isInteger(endRaw) || endRaw !== end)
-    return { ok: false, reason: 'End time must be a whole number (in minutes).' };
-
-  if (start < 0) return { ok: false, reason: 'Start time must be at least 0 (00:00).' };
-  if (start > 1440) return { ok: false, reason: 'Start time must not exceed 1440.' };
-
-  if (start <= now) return { ok: false, reason: 'Start time must be strictly after the current time.' };
-
-  if (end <= start) return { ok: false, reason: 'End time must be strictly greater than the start time.' };
-  if (end > 1440) return { ok: false, reason: 'End time must be at most 1440 (24:00).' };
-
-  const duration = end - start;
-  if (duration > 120) return { ok: false, reason: `Duration must not exceed 120 minutes (requested ${duration} min).` };
-
-  return { ok: true };
+  return { status: 'available', available: true, code: 'OK', message: MESSAGES.OK };
 };

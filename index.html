@@ -11,8 +11,32 @@
     <meta property="og:image" content="https://bolt.new/static/og_default.png" />
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="twitter:image" content="https://bolt.new/static/og_default.png" />
+    <style>
+      .about-nav {
+        padding: 12px 20px;
+        text-align: right;
+        font-family: 'Inter', sans-serif;
+      }
+      .about-btn {
+        display: inline-block;
+        padding: 8px 16px;
+        background-color: #2563eb;
+        color: #ffffff;
+        text-decoration: none;
+        font-size: 14px;
+        font-weight: 500;
+        border-radius: 6px;
+        transition: background-color 0.2s;
+      }
+      .about-btn:hover {
+        background-color: #1d4ed8;
+      }
+    </style>
   </head>
   <body>
+    <nav class="about-nav">
+      <a href="/about.html" class="about-btn">About Project</a>
+    </nav>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
